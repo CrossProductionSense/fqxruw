@@ -1,0 +1,216 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+from api.exchange_apis.binance.account import BinanceAccount
+from api.databases.crud.autotrade_crud import AutotradeCrud
+from pybinbot import (
+    ExchangeId,
+    OrderType,
+    TimeInForce,
+    OrderSide,
+    OrderStatus,
+    supress_notation,
+    DeleteOrderError,
+)
+from api.databases.crud.symbols_crud import SymbolsCrud
+
+
+class BinanceOrderController(BinanceAccount):
+    """
+    Always GTC and limit orders
+    limit/market orders will be decided by matching_engine
+    PRICE_FILTER decimals
+
+    Methods and attributes here are all unrelated to database operations
+    this is highly tied to the Binance API
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Inherted attributes
+        self.price_precision: int
+        self.qty_precision: int
+        self.symbols_crud = SymbolsCrud()
+        self.autotrade_settings = AutotradeCrud().get_settings()
+        self.exchange_id: ExchangeId = self.autotrade_settings.exchange_id
+
+    def calculate_qty_precision(self, symbol: str) -> int:
+        """
+        Calculate the quantity precision for the symbol
+        taking data from API db
+        """
+        symbol_info = self.symbols_crud.get_symbol(symbol)
+        return symbol_info.qty_precision
+
+    def sell_order(
+        self, symbol: str, qty: float, price_precision: int = 0, qty_precision: int = 0
+    ):
+        """
+        If price is not provided by matching engine,
+        sell at market price
+        """
+        book_price = float(self.matching_engine(symbol, True, qty))
+        if price_precision == 0:
+            price_precision = self.price_precision
+        if qty_precision == 0:
+            qty_precision = self.qty_precision
+
+        if book_price > 0:
+            payload = {
+                "symbol": symbol,
+                "side": OrderSide.sell,
+                "type": OrderType.limit,
+                "timeInForce": TimeInForce.fok,
+                "price": supress_notation(book_price, price_precision),
+                "quantity": supress_notation(qty, qty_precision),
+            }
+        else:
+            payload = {
+                "symbol": symbol,
+                "side": OrderSide.sell,
+                "type": OrderType.market,
+                "quantity": supress_notation(qty, qty_precision),
+            }
+
+        data = self.signed_request(url=self.order_url, method="POST", payload=payload)
+
+        # Fixed expired orders
+        if data["status"] == OrderStatus.EXPIRED.value:
+            # do a market order, otherwise we could enter into a Expired infinite loop
+            payload = {
+                "symbol": symbol,
+                "side": OrderSide.sell,
+                "type": OrderType.market,
+                "quantity": supress_notation(qty, qty_precision),
+            }
+            data = self.signed_request(
+                url=self.order_url, method="POST", payload=payload
+            )
+
+        return data
+
+    def buy_order(
+        self, symbol: str, qty: float, price_precision: int = 0, qty_precision: int = 0
+    ):
+        book_price = self.matching_engine(symbol, False, qty)
+
+        # this gives flexibility to use quote values
+        if price_precision == 0:
+            price_precision = self.price_precision
+        if qty_precision == 0:
+            qty_precision = self.qty_precision
+
+        if book_price > 0:
+            payload = {
+                "symbol": symbol,
+                "side": OrderSide.buy,
+                "type": OrderType.limit,
+                "timeInForce": TimeInForce.fok,
+                "price": supress_notation(book_price, price_precision),
+                "quantity": supress_notation(qty, qty_precision),
+            }
+        else:
+            # Use market price if matching engine can't find a price
+            payload = {
+                "symbol": symbol,
+                "side": OrderSide.buy,
+                "type": OrderType.market,
+                "quantity": supress_notation(qty, qty_precision),
+            }
+
+        data = self.signed_request(url=self.order_url, method="POST", payload=payload)
+
+        if data["status"] == OrderStatus.EXPIRED.value:
+            payload = {
+                "symbol": symbol,
+                "side": OrderSide.buy,
+                "type": OrderType.market,
+                "quantity": supress_notation(qty, qty_precision),
+            }
+            data = self.signed_request(
+                url=self.order_url, method="POST", payload=payload
+            )
+
+        return data
+
+    def delete_order(self, symbol: str, order_id: int):
+        """
+        Cancels single order by symbol
+        - Optimal for open orders table
+        """
+        if not symbol:
+            raise DeleteOrderError("Missing symbol parameter")
+        if not order_id:
+            raise DeleteOrderError("Missing order_id parameter")
+
+        payload = {
+            "symbol": symbol,
+            "orderId": order_id,
+        }
+        data = self.signed_request(
+            url=f"{self.order_url}", method="DELETE", payload=payload
+        )
+        return data
+
+    def buy_margin_order(self, symbol: str, qty: float):
+        """
+        python-binance wrapper function to make it less verbose and less dependant
+        """
+        price = self.matching_engine(symbol, False, qty)
+
+        if price > 0:
+            payload = {
+                "symbol": symbol,
+                "side": OrderSide.buy,
+                "type": OrderType.limit,
+                "timeInForce": TimeInForce.gtc,
+                "quantity": qty,
+                "price": price,
+                "isIsolated": "TRUE",
+            }
+        else:
+            payload = {
+                "symbol": symbol,
+                "side": OrderSide.buy,
+                "type": OrderType.market,
+                "quantity": qty,
+                "isIsolated": "TRUE",
+            }
+
+        data = self.signed_request(
+            url=self.margin_order, method="POST", payload=payload
+        )
+
+        return data
+
+    def sell_margin_order(self, symbol: str, qty: float):
+        """
+        python-binance wrapper function to make it less verbose and less dependant
+        """
+        price = self.matching_engine(symbol, True, qty)
+
+        if price > 0:
+            payload = {
+                "symbol": symbol,
+                "side": OrderSide.sell,
+                "type": OrderType.limit,
+                "timeInForce": TimeInForce.gtc,
+                "quantity": supress_notation(qty, self.qty_precision),
+                "price": price,
+                "isIsolated": "TRUE",
+            }
+        else:
+            payload = {
+                "symbol": symbol,
+                "side": OrderSide.sell,
+                "type": OrderType.market,
+                "quantity": supress_notation(qty, self.qty_precision),
+                "isIsolated": "TRUE",
+            }
+
+        data = self.signed_request(
+            url=self.margin_order, method="POST", payload=payload
+        )
+
+        if float(data["price"]) == 0:
+            data["price"] = data["fills"][0]["price"]
+
+        return data

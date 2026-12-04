@@ -1,0 +1,1412 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import types
+from unittest.mock import Mock
+from time import time
+from typing import Any, cast
+from uuid import uuid4
+
+import pytest
+from kucoin_universal_sdk.generate.futures.order.model_add_order_req import (
+    AddOrderReq,
+)
+from kucoin_universal_sdk.generate.futures.order.model_get_stop_order_list_resp import (
+    GetStopOrderListItems,
+)
+from kucoin_universal_sdk.generate.futures.positions.model_get_position_details_resp import (
+    GetPositionDetailsResp,
+)
+from pybinbot import (
+    BotModel,
+    DealModel,
+    DealType,
+    MarketType,
+    OrderBase,
+    OrderModel,
+    OrderStatus,
+    OrderType,
+    Position,
+    RecoveryBotModel,
+    Status,
+)
+
+from pybinbot.models.deal import ConditionalCloseOrder
+
+from api.exchange_apis.kucoin.futures.futures_deal import KucoinPositionDeal
+from api.exchange_apis.kucoin.futures.utils import (
+    TRAILING_STOP_REPLACE_COOLDOWN_MS,
+    should_refresh_trailing_stop_loss,
+)
+from streaming.base import BaseStreaming
+from streaming.lifecycle import Lifecycle
+
+
+def _stop_order(**kwargs) -> GetStopOrderListItems:
+    return GetStopOrderListItems(**kwargs)
+
+
+def _position(current_qty: int | None = None) -> GetPositionDetailsResp:
+    return GetPositionDetailsResp(current_qty=current_qty)
+
+
+def _done_order(order_id: str) -> Any:
+    """KuCoin `retrieve_order` stub for an order that is no longer active."""
+    return types.SimpleNamespace(
+        id=order_id,
+        is_active=False,
+        filled_size=0,
+        avg_deal_price=0,
+        cancel_exist=True,
+        created_at=1,
+        status=types.SimpleNamespace(value="done"),
+    )
+
+
+def _make_deal(
+    *,
+    stop_loss: float = 2.0,
+    stop_loss_price: float = 98.0,
+    trailing_stop_loss_price: float = 0.0,
+    recovery_source: bool = False,
+    orders: list | None = None,
+    position: Position = Position.long,
+) -> Any:
+    """Build a KucoinPositionDeal stub with no exchange / DB side effects."""
+    deal = cast(Any, KucoinPositionDeal.__new__(KucoinPositionDeal))
+    deal.price_precision = 2
+    deal.kucoin_symbol = "BEATUSDTM"
+    deal.kucoin_symbol_data = types.SimpleNamespace(tick_size=0.01, multiplier=1)
+    deal.tick_size = 0.01
+    deal.symbol_info = types.SimpleNamespace(futures_leverage=1, qty_precision=0)
+    deal.active_bot = BotModel(
+        pair="BEATUSDT",
+        position=position,
+        stop_loss=stop_loss,
+        recovery_params=RecoveryBotModel(id=uuid4(), created_at=1, updated_at=1)
+        if recovery_source
+        else None,
+        deal=DealModel(
+            opening_price=100.0,
+            opening_qty=1,
+            stop_loss_price=stop_loss_price,
+            trailing_stop_loss_price=trailing_stop_loss_price,
+        ),
+    )
+    if orders is not None:
+        deal.active_bot.orders = orders
+
+    deal.controller = types.SimpleNamespace(
+        save=lambda *args, **kwargs: None,
+        update_logs=lambda *args, **kwargs: None,
+    )
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_all_stop_loss_orders=lambda symbol: [],
+        batch_cancel_stop_loss_orders=lambda ids: None,
+        place_futures_order=lambda **kwargs: None,
+        retrieve_order=_done_order,
+    )
+    return deal
+
+
+def _make_position_deal(**kwargs) -> Any:
+    return _make_deal(**kwargs)
+
+
+def _make_lifecycle(*, interval_ms: int = 15 * 60 * 1000, **kwargs) -> Lifecycle:
+    execution = _make_deal(**kwargs)
+    base_streaming = types.SimpleNamespace(
+        interval=types.SimpleNamespace(get_ms=lambda: interval_ms),
+    )
+    return Lifecycle(
+        execution=execution, base_streaming=cast(BaseStreaming, base_streaming)
+    )
+
+
+@pytest.mark.parametrize("position", [Position.long, Position.short])
+def test_trailing_mode_ignores_a_retained_fixed_take_profit(position) -> None:
+    """The terminal keeps the fixed 2.3% when trailing is switched on; the bot
+    must keep trailing to 3% instead of closing at 2.3%."""
+    deal = _make_lifecycle(position=position)
+    deal.klines = []
+    deal.btc_klines = []
+    bot = deal.execution.active_bot
+    bot.trailing = True
+    bot.trailing_profit = 3.0
+    bot.trailing_deviation = 1.0
+    bot.take_profit = 2.3
+    bot.deal.stop_loss_price = 98.0 if position == Position.long else 102.0
+    close_all = Mock(return_value=bot)
+    cast(Any, deal.execution).close_all = close_all
+
+    # Beyond the 2.3% fixed target, short of the 3% trailing trigger.
+    Lifecycle.exit(deal, close_price=102.5 if position == Position.long else 97.5)
+
+    close_all.assert_not_called()
+    assert bot.deal.take_profit_price == 0
+
+
+def test_disabled_take_profit_never_closes() -> None:
+    deal = _make_lifecycle(position=Position.long)
+    deal.klines = []
+    deal.btc_klines = []
+    deal.execution.active_bot.take_profit = 0
+    deal.execution.active_bot.deal.stop_loss_price = 98.0
+    close_all = Mock(return_value=deal.execution.active_bot)
+    cast(Any, deal.execution).close_all = close_all
+
+    Lifecycle.exit(deal, close_price=150.0)
+
+    close_all.assert_not_called()
+    assert deal.execution.active_bot.deal.take_profit_price == 0
+
+
+def test_place_stop_loss_for_margin_short_uses_price_above_entry():
+    captured: dict[str, Any] = {}
+
+    def fake_place_futures_order(**kwargs):
+        captured.update(kwargs)
+        return OrderBase(
+            order_id="sl-order-1",
+            order_type="market",
+            pair=kwargs["symbol"],
+            timestamp=1775008219262,
+            order_side="buy",
+            qty=1,
+            price=kwargs["stop_price"],
+            status=OrderStatus.NEW,
+            time_in_force="GTC",
+            deal_type=DealType.stop_loss,
+        )
+
+    deal = cast(Any, KucoinPositionDeal.__new__(KucoinPositionDeal))
+    deal.price_precision = 4
+    deal.kucoin_symbol = "BEATUSDTM"
+    deal.kucoin_symbol_data = types.SimpleNamespace(tick_size=0.0001, multiplier=1)
+    deal.tick_size = 0.0001
+    deal.symbol_info = types.SimpleNamespace(futures_leverage=1)
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        place_futures_order=fake_place_futures_order
+    )
+    deal.controller = types.SimpleNamespace(
+        update_logs=lambda **kwargs: None,
+        save=lambda *args, **kwargs: None,
+    )
+    deal.active_bot = BotModel(
+        pair="BEATUSDT",
+        position=Position.short,
+        stop_loss=2.0,
+        recovery_source=False,
+        deal=DealModel(
+            opening_price=100.0,
+            stop_loss_price=102.0,
+            opening_qty=1,
+        ),
+    )
+
+    KucoinPositionDeal.place_stop_loss(deal)
+
+    assert captured["side"] == AddOrderReq.SideEnum.BUY
+    assert captured["stop"] == AddOrderReq.StopEnum.UP
+    assert captured["stop_price"] == 102.0
+    assert captured["leverage"] == 1
+
+
+@pytest.mark.parametrize(
+    "exchange_qty,stored_qty",
+    [
+        pytest.param(922, 1800, id="live_position_beats_stored_quantity"),
+        pytest.param(None, 922, id="falls_back_to_historical_quantity"),
+    ],
+)
+def test_place_stop_loss_sizes_from_the_live_position_then_history(
+    exchange_qty, stored_qty
+):
+    deal = _make_deal()
+    deal.active_bot.deal.opening_qty = 4522
+    deal.active_bot.deal.current_position_qty = stored_qty
+    captured: dict[str, Any] = {}
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_futures_position=lambda symbol: _position(exchange_qty),
+        get_all_stop_loss_orders=lambda symbol: [],
+        place_futures_order=lambda **kwargs: (
+            captured.update(kwargs)
+            or OrderBase(
+                order_id="sized-stop",
+                order_type="market",
+                pair=kwargs["symbol"],
+                timestamp=1,
+                order_side="sell",
+                qty=kwargs["size"],
+                price=kwargs["stop_price"],
+                status=OrderStatus.NEW,
+                time_in_force="GTC",
+                deal_type=DealType.stop_loss,
+            )
+        ),
+        retrieve_order=_done_order,
+    )
+
+    deal.place_stop_loss()
+
+    assert captured["size"] == 922
+    assert deal.active_bot.deal.current_position_qty == 922
+
+
+def test_current_position_quantity_treats_exchange_zero_as_confirmed_flat():
+    deal = _make_deal()
+    deal.symbol_info.qty_precision = 0
+    deal.active_bot.deal.opening_qty = 4522
+    deal.active_bot.deal.current_position_qty = 922
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_futures_position=lambda symbol: _position(0),
+    )
+
+    qty = deal.current_position_quantity()
+
+    assert qty == 0
+    assert deal.active_bot.deal.current_position_qty == 0
+
+
+def test_place_stop_loss_adopts_matching_kucoin_order_without_duplicate():
+    deal = _make_deal()
+    deal.active_bot.deal.current_position_qty = 1
+    place_order = cast(Any, types.SimpleNamespace(calls=0))
+
+    def record_place(**kwargs):
+        place_order.calls += 1
+
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_futures_position=lambda symbol: _position(1),
+        get_all_stop_loss_orders=lambda symbol: [
+            _stop_order(
+                id="existing-kucoin-stop",
+                client_oid="kucoin-client-oid",
+                stop_price="98",
+                size=1,
+                side="sell",
+                reduce_only=True,
+                created_at=1,
+            )
+        ],
+        place_futures_order=record_place,
+        retrieve_order=_done_order,
+    )
+
+    deal.place_stop_loss()
+
+    assert place_order.calls == 0
+    assert deal.active_bot.orders[-1].order_id == "existing-kucoin-stop"
+
+
+def test_reconcile_exchange_stop_replaces_stale_quantity():
+    deal = _make_deal()
+    deal.symbol_info.qty_precision = 0
+    deal.active_bot.deal.opening_qty = 4522
+    deal.active_bot.deal.current_position_qty = 1800
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_futures_position=lambda symbol: _position(922),
+        get_all_stop_loss_orders=lambda symbol: [
+            _stop_order(id="oversized-stop", stop_price="98", size=1800)
+        ],
+        retrieve_order=_done_order,
+    )
+    cancelled: list[bool] = []
+    replacements: list[float | None] = []
+    deal.cancel_current_sl = lambda **kwargs: cancelled.append(True)
+    deal.place_stop_loss = lambda position_qty=None: replacements.append(position_qty)
+
+    deal.reconcile_exchange_sl()
+
+    assert cancelled == [True]
+    assert replacements == [922]
+
+
+def test_place_stop_loss_leaves_immediate_fill_for_position_and_price_reconciliation():
+    saved_bots: list[BotModel] = []
+    deal = _make_deal()
+    deal.active_bot.status = Status.active
+    deal.controller = types.SimpleNamespace(
+        save=lambda bot: saved_bots.append(bot.model_copy(deep=True)),
+        update_logs=lambda **kwargs: None,
+    )
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        place_futures_order=lambda **kwargs: OrderBase(
+            order_id="immediate-stop-fill",
+            order_type="market",
+            pair=kwargs["symbol"],
+            timestamp=1_788_529_590_286,
+            order_side="sell",
+            qty=1,
+            price=98.0,
+            status=OrderStatus.FILLED,
+            time_in_force="GTC",
+            deal_type=DealType.stop_loss,
+        )
+    )
+
+    KucoinPositionDeal.place_stop_loss(deal)
+
+    assert deal.active_bot.status == Status.active
+    assert deal.active_bot.deal.closing_price == 0
+    assert deal.active_bot.deal.closing_qty == 0
+    assert deal.active_bot.orders[-1].status == OrderStatus.FILLED
+    assert deal.awaiting_close_confirmation()
+    assert saved_bots[-1].status == Status.active
+
+
+def test_open_deal_does_not_reactivate_an_immediately_filled_stop_loss():
+    saved_statuses: list[Status] = []
+    deal = _make_deal(
+        orders=[
+            OrderModel(
+                order_id="filled-entry",
+                order_type="market",
+                pair="BEATUSDTM",
+                timestamp=1,
+                order_side="buy",
+                qty=1,
+                price=100.0,
+                status=OrderStatus.FILLED,
+                time_in_force="GTC",
+                deal_type=DealType.base_order,
+            )
+        ]
+    )
+
+    def complete_during_parameter_update() -> BotModel:
+        deal.active_bot.status = Status.completed
+        deal.active_bot.deal.closing_price = 98.0
+        deal.active_bot.deal.closing_qty = 1
+        deal.active_bot.deal.closing_timestamp = 2
+        return deal.active_bot
+
+    deal.recompute_derived_prices = lambda: deal.active_bot
+    deal.reconcile_exchange_sl = complete_during_parameter_update
+    deal.reconcile_take_profit = lambda: None
+    deal.controller = types.SimpleNamespace(
+        save=lambda bot: saved_statuses.append(bot.status),
+    )
+
+    result = KucoinPositionDeal.open_deal(deal)
+
+    assert result.status == Status.completed
+    assert result.deal.closing_price == 98.0
+    assert saved_statuses[-1] == Status.completed
+
+
+def test_should_replace_stop_loss_order_blocks_immaterial_move():
+    deal = _make_deal()
+    # Move from 98.0 → 98.05 is well below the 0.15% min-move threshold (0.147)
+    assert (
+        KucoinPositionDeal.should_replace_stop_loss_order(
+            deal,
+            current_stop_price=98.0,
+            new_stop_price=98.05,
+            last_replace_ts_ms=None,
+        )
+        is False
+    )
+
+
+def test_should_replace_stop_loss_order_blocks_within_cooldown():
+    deal = _make_deal()
+    now_ms = int(time() * 1000)
+    # Material move (98.0 → 99.0) but recent replace timestamp
+    assert (
+        KucoinPositionDeal.should_replace_stop_loss_order(
+            deal,
+            current_stop_price=98.0,
+            new_stop_price=99.0,
+            last_replace_ts_ms=now_ms - 1000,
+        )
+        is False
+    )
+
+
+def test_should_replace_stop_loss_order_allows_after_cooldown_with_material_move():
+    deal = _make_deal()
+    stale_ts = int(time() * 1000) - (
+        KucoinPositionDeal.STOP_LOSS_REPLACE_COOLDOWN_MS + 1000
+    )
+    assert (
+        KucoinPositionDeal.should_replace_stop_loss_order(
+            deal,
+            current_stop_price=98.0,
+            new_stop_price=99.0,
+            last_replace_ts_ms=stale_ts,
+        )
+        is True
+    )
+
+
+def test_should_replace_stop_loss_order_blocks_worse_move():
+    deal = _make_deal()
+    # Long position: lower SL is worse — never replace toward a worse stop.
+    assert (
+        KucoinPositionDeal.should_replace_stop_loss_order(
+            deal,
+            current_stop_price=99.0,
+            new_stop_price=97.0,
+            last_replace_ts_ms=None,
+        )
+        is False
+    )
+
+
+def test_reconcile_exchange_sl_delegates_armed_trailing_to_exchange_service():
+    calls: list[str] = []
+    deal = _make_deal(trailing_stop_loss_price=99.0)
+    deal.cancel_current_sl = lambda **kwargs: calls.append("cancel")
+    deal.place_stop_loss = lambda **kwargs: calls.append("place")
+    deal.reconcile_trailing_stop_loss = lambda **kwargs: calls.append("trailing")
+
+    KucoinPositionDeal.reconcile_exchange_sl(deal)
+
+    assert calls == ["trailing"]
+
+
+def test_reconcile_exchange_sl_keeps_existing_armed_trailing_stop():
+    calls: list[str] = []
+    deal = _make_position_deal(trailing_stop_loss_price=99.0)
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_all_stop_loss_orders=lambda symbol: [
+            _stop_order(stop_price="99.0", id="trail-1")
+        ],
+        batch_cancel_stop_loss_orders=lambda ids: None,
+        retrieve_order=_done_order,
+    )
+    deal.cancel_current_sl = lambda **kwargs: calls.append("cancel")
+    deal.place_stop_loss = lambda **kwargs: calls.append("place")
+    deal.place_trailing_stop_loss = lambda **kwargs: calls.append("trailing")
+
+    KucoinPositionDeal.reconcile_exchange_sl(deal)
+
+    assert calls == []
+
+
+def test_reconcile_trailing_stop_loss_replaces_worse_exchange_stop():
+    calls: list[str] = []
+    deal = _make_position_deal(trailing_stop_loss_price=99.0)
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_all_stop_loss_orders=lambda symbol: [
+            _stop_order(stop_price="97.0", id="stale-emergency-sl")
+        ],
+        batch_cancel_stop_loss_orders=lambda ids: None,
+        retrieve_order=_done_order,
+    )
+    deal.place_trailing_stop_loss = lambda **kwargs: calls.append("trailing")
+
+    KucoinPositionDeal.reconcile_trailing_stop_loss(deal)
+
+    assert calls == ["trailing"]
+
+
+def test_reconcile_trailing_stop_loss_keeps_better_exchange_stop():
+    calls: list[str] = []
+    deal = _make_position_deal(trailing_stop_loss_price=99.0)
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_all_stop_loss_orders=lambda symbol: [
+            _stop_order(stop_price="100.0", id="manual-tighter-sl")
+        ],
+        batch_cancel_stop_loss_orders=lambda ids: None,
+        retrieve_order=_done_order,
+    )
+    deal.place_trailing_stop_loss = lambda **kwargs: calls.append("trailing")
+
+    KucoinPositionDeal.reconcile_trailing_stop_loss(deal)
+
+    assert calls == []
+
+
+def test_reconcile_trailing_stop_loss_uses_tracked_trailing_order():
+    calls: list[str] = []
+    now_ms = int(time() * 1000)
+    emergency_order = OrderModel(
+        order_id="emergency-sl",
+        order_type="market",
+        pair="BEATUSDT",
+        order_side="sell",
+        qty=1,
+        price=97.0,
+        status=OrderStatus.NEW,
+        timestamp=now_ms - 20_000,
+        time_in_force="GTC",
+        deal_type=DealType.stop_loss,
+    )
+    trailing_order = OrderModel(
+        order_id="trail-1",
+        order_type="market",
+        pair="BEATUSDT",
+        order_side="sell",
+        qty=1,
+        price=99.0,
+        status=OrderStatus.NEW,
+        timestamp=now_ms - (TRAILING_STOP_REPLACE_COOLDOWN_MS + 1_000),
+        time_in_force="GTC",
+        deal_type=DealType.trailing_profit,
+    )
+    deal = _make_position_deal(
+        trailing_stop_loss_price=99.0,
+        orders=[emergency_order, trailing_order],
+    )
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_all_stop_loss_orders=lambda symbol: [
+            _stop_order(stop_price="97.0", id="emergency-sl"),
+            _stop_order(stop_price="99.0", id="trail-1"),
+        ],
+        batch_cancel_stop_loss_orders=lambda ids: None,
+        retrieve_order=_done_order,
+    )
+    deal.place_trailing_stop_loss = lambda **kwargs: calls.append("trailing")
+
+    KucoinPositionDeal.reconcile_trailing_stop_loss(deal)
+
+    assert calls == []
+
+
+def test_place_trailing_stop_loss_keeps_existing_exchange_stop_without_cancel():
+    calls: list[str] = []
+    deal = _make_position_deal(trailing_stop_loss_price=99.0)
+    deal.controller = types.SimpleNamespace(
+        update_logs=lambda *args, **kwargs: None,
+        save=lambda bot: None,
+    )
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_futures_position=lambda symbol: _position(1),
+        get_all_stop_loss_orders=lambda symbol: [
+            _stop_order(stop_price="99.0", id="trail-1")
+        ],
+        batch_cancel_stop_loss_orders=lambda ids: calls.append("cancel"),
+        place_futures_order=lambda **kwargs: calls.append("place"),
+        retrieve_order=_done_order,
+    )
+
+    KucoinPositionDeal.place_trailing_stop_loss(deal)
+
+    assert calls == []
+    assert deal.active_bot.orders == []
+
+
+def test_place_trailing_stop_loss_adopts_tighter_exchange_stop_for_short():
+    calls: list[str] = []
+    deal = _make_position_deal(
+        position=Position.short,
+        trailing_stop_loss_price=99.0,
+    )
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_futures_position=lambda symbol: _position(-1),
+        get_all_stop_loss_orders=lambda symbol: [
+            _stop_order(stop_price="97.0", id="manually-tightened-stop")
+        ],
+        batch_cancel_stop_loss_orders=lambda ids: calls.append("cancel"),
+        place_futures_order=lambda **kwargs: calls.append("place"),
+    )
+
+    KucoinPositionDeal.place_trailing_stop_loss(deal)
+
+    assert calls == []
+    assert deal.active_bot.deal.trailing_stop_loss_price == 97.0
+
+
+def test_place_trailing_stop_loss_cancels_only_tracked_trailing_order():
+    cancelled_ids: list[str] = []
+    now_ms = int(time() * 1000)
+    emergency_order = OrderModel(
+        order_id="emergency-sl",
+        order_type="market",
+        pair="BEATUSDT",
+        order_side="sell",
+        qty=1,
+        price=97.0,
+        status=OrderStatus.NEW,
+        timestamp=now_ms - 20_000,
+        time_in_force="GTC",
+        deal_type=DealType.stop_loss,
+    )
+    trailing_order = OrderModel(
+        order_id="trail-1",
+        order_type="market",
+        pair="BEATUSDT",
+        order_side="sell",
+        qty=1,
+        price=98.0,
+        status=OrderStatus.NEW,
+        timestamp=now_ms - (TRAILING_STOP_REPLACE_COOLDOWN_MS + 1_000),
+        time_in_force="GTC",
+        deal_type=DealType.trailing_profit,
+    )
+
+    def fake_place_futures_order(**kwargs):
+        return OrderBase(
+            order_id="trail-2",
+            order_type="market",
+            pair=kwargs["symbol"],
+            timestamp=now_ms,
+            order_side="sell",
+            qty=1,
+            price=kwargs["stop_price"],
+            status=OrderStatus.NEW,
+            time_in_force="GTC",
+            deal_type=DealType.trailing_profit,
+        )
+
+    deal = _make_position_deal(
+        trailing_stop_loss_price=99.0,
+        orders=[emergency_order, trailing_order],
+    )
+    deal.controller = types.SimpleNamespace(
+        update_logs=lambda *args, **kwargs: None,
+        save=lambda bot: None,
+    )
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_futures_position=lambda symbol: _position(1),
+        get_all_stop_loss_orders=lambda symbol: [
+            _stop_order(stop_price="97.0", id="emergency-sl"),
+            _stop_order(stop_price="98.0", id="trail-1"),
+        ],
+        batch_cancel_stop_loss_orders=lambda ids: cancelled_ids.extend(ids),
+        place_futures_order=fake_place_futures_order,
+        retrieve_order=_done_order,
+    )
+
+    KucoinPositionDeal.place_trailing_stop_loss(deal)
+
+    assert cancelled_ids == ["trail-1"]
+    assert [order.order_id for order in deal.active_bot.orders] == [
+        "emergency-sl",
+        "trail-1",
+        "trail-2",
+    ]
+
+
+def test_place_trailing_stop_loss_blocks_recent_trailing_replace():
+    calls: list[str] = []
+    now_ms = int(time() * 1000)
+    recent_trailing_order = OrderModel(
+        order_id="trail-1",
+        order_type="market",
+        pair="BEATUSDT",
+        order_side="sell",
+        qty=1,
+        price=98.0,
+        status=OrderStatus.NEW,
+        timestamp=now_ms - 1000,
+        time_in_force="GTC",
+        deal_type=DealType.trailing_profit,
+    )
+    deal = _make_position_deal(
+        trailing_stop_loss_price=99.0,
+        orders=[recent_trailing_order],
+    )
+    deal.controller = types.SimpleNamespace(
+        update_logs=lambda *args, **kwargs: None,
+        save=lambda bot: None,
+    )
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_futures_position=lambda symbol: _position(1),
+        get_all_stop_loss_orders=lambda symbol: [
+            _stop_order(stop_price="98.0", id="trail-1")
+        ],
+        batch_cancel_stop_loss_orders=lambda ids: calls.append("cancel"),
+        place_futures_order=lambda **kwargs: calls.append("place"),
+        retrieve_order=_done_order,
+    )
+
+    KucoinPositionDeal.place_trailing_stop_loss(deal)
+
+    assert calls == []
+    assert deal.active_bot.orders == [recent_trailing_order]
+
+
+def test_last_trailing_stop_replace_ignores_emergency_and_terminal_trailing_orders():
+    now_ms = int(time() * 1000)
+    emergency_order = OrderModel(
+        order_id="emergency-sl",
+        order_type="market",
+        pair="BEATUSDT",
+        order_side="sell",
+        qty=1,
+        price=97.0,
+        status=OrderStatus.NEW,
+        timestamp=now_ms,
+        time_in_force="GTC",
+        deal_type=DealType.stop_loss,
+    )
+    closed_trailing_order = OrderModel(
+        order_id="trail-closed",
+        order_type="market",
+        pair="BEATUSDT",
+        order_side="sell",
+        qty=1,
+        price=98.0,
+        status=OrderStatus.CANCELED,
+        timestamp=now_ms - 1_000,
+        time_in_force="GTC",
+        deal_type=DealType.trailing_profit,
+    )
+    active_trailing_order = OrderModel(
+        order_id="trail-active",
+        order_type="market",
+        pair="BEATUSDT",
+        order_side="sell",
+        qty=1,
+        price=98.5,
+        status=OrderStatus.NEW,
+        timestamp=now_ms - 2_000,
+        time_in_force="GTC",
+        deal_type=DealType.trailing_profit,
+    )
+    deal = _make_position_deal(
+        orders=[emergency_order, closed_trailing_order, active_trailing_order],
+    )
+
+    assert KucoinPositionDeal.last_trailing_stop_replace_ts_ms(deal) == now_ms - 2_000
+
+
+def test_place_trailing_stop_loss_logs_new_status_as_armed_stop():
+    calls: list[dict] = []
+
+    def fake_place_futures_order(**kwargs):
+        calls.append(kwargs)
+        return OrderBase(
+            order_id="trail-1",
+            order_type="market",
+            pair=kwargs["symbol"],
+            timestamp=1775008219262,
+            order_side="sell",
+            qty=1,
+            price=kwargs["stop_price"],
+            status=OrderStatus.NEW,
+            time_in_force="GTC",
+            deal_type=DealType.trailing_profit,
+        )
+
+    deal = _make_position_deal(trailing_stop_loss_price=99.0)
+    deal.controller = types.SimpleNamespace(
+        update_logs=lambda *args, **kwargs: None,
+        save=lambda bot: None,
+    )
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_futures_position=lambda symbol: _position(1),
+        get_all_stop_loss_orders=lambda symbol: [],
+        batch_cancel_stop_loss_orders=lambda ids: None,
+        place_futures_order=fake_place_futures_order,
+        retrieve_order=_done_order,
+    )
+
+    KucoinPositionDeal.place_trailing_stop_loss(deal)
+
+    assert len(calls) == 1
+    assert calls[0]["order_type"] == OrderType.limit
+    # Long trailing stop 99.0: the sell limit rests 0.5% lower, on the tick.
+    assert calls[0]["price"] == 98.5
+    assert any(
+        "Trailing stop armed on exchange with status" in log
+        for log in deal.active_bot.logs
+    )
+    assert not any("not filled immediately" in log for log in deal.active_bot.logs)
+
+
+def test_should_refresh_trailing_stop_loss_allows_first_stop():
+    assert (
+        should_refresh_trailing_stop_loss(
+            current_stop_price=0.0,
+            new_stop_price=99.0,
+            direction=1,
+        )
+        is True
+    )
+
+
+def test_should_refresh_trailing_stop_loss_blocks_small_long_improvement():
+    assert (
+        should_refresh_trailing_stop_loss(
+            current_stop_price=100.0,
+            new_stop_price=100.1,
+            direction=1,
+        )
+        is False
+    )
+
+
+def test_should_refresh_trailing_stop_loss_allows_material_long_improvement():
+    assert (
+        should_refresh_trailing_stop_loss(
+            current_stop_price=100.0,
+            new_stop_price=100.2,
+            direction=1,
+        )
+        is True
+    )
+
+
+def test_should_refresh_trailing_stop_loss_blocks_recent_replace():
+    now_ms = int(time() * 1000)
+
+    assert (
+        should_refresh_trailing_stop_loss(
+            current_stop_price=100.0,
+            new_stop_price=101.0,
+            direction=1,
+            last_replace_ts_ms=now_ms - 1000,
+        )
+        is False
+    )
+
+
+def test_should_refresh_trailing_stop_loss_blocks_recent_replace_without_local_stop():
+    now_ms = int(time() * 1000)
+
+    assert (
+        should_refresh_trailing_stop_loss(
+            current_stop_price=0.0,
+            new_stop_price=101.0,
+            direction=1,
+            last_replace_ts_ms=now_ms - 1000,
+        )
+        is False
+    )
+
+
+def test_should_refresh_trailing_stop_loss_blocks_small_short_improvement():
+    assert (
+        should_refresh_trailing_stop_loss(
+            current_stop_price=100.0,
+            new_stop_price=99.9,
+            direction=-1,
+        )
+        is False
+    )
+
+
+def test_should_refresh_trailing_stop_loss_allows_material_short_improvement():
+    assert (
+        should_refresh_trailing_stop_loss(
+            current_stop_price=100.0,
+            new_stop_price=99.8,
+            direction=-1,
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("algorithm_name", "position"),
+    [
+        ("top_gainer_early_momentum", Position.long),
+        ("top_loser_early_momentum", Position.short),
+        ("top_gainer_short", Position.short),
+    ],
+)
+def test_reconcile_exchange_sl_places_native_backstop_for_strategy(
+    algorithm_name: str,
+    position: Position,
+):
+    calls: list[str] = []
+    deal = _make_deal(position=position)
+    deal.active_bot.name = algorithm_name
+    deal.cancel_current_sl = lambda **kwargs: calls.append("cancel")
+    deal.place_stop_loss = lambda **kwargs: calls.append("place")
+
+    KucoinPositionDeal.reconcile_exchange_sl(deal)
+
+    assert calls == ["cancel", "place"]
+
+
+@pytest.mark.parametrize("recovery_enabled", [False, True])
+def test_top_gainer_short_ignores_recovery_configuration_for_native_stop(
+    recovery_enabled: bool,
+):
+    calls: list[str] = []
+    deal = _make_deal(
+        recovery_source=not recovery_enabled,
+        position=Position.short,
+    )
+    deal.active_bot.name = "top_gainer_short"
+    if recovery_enabled:
+        recovery_id = uuid4()
+        deal.active_bot.recovery_mode_id = recovery_id
+        deal.active_bot.recovery_params = RecoveryBotModel(
+            id=recovery_id,
+            reversal_path="recovery",
+            source_contracts=1,
+            source_loss_fiat=1.0,
+            stop_loss_pct=2.0,
+            created_at=1,
+            updated_at=1,
+        )
+    deal.cancel_current_sl = lambda **kwargs: calls.append("cancel")
+    deal.place_stop_loss = lambda **kwargs: calls.append("place")
+
+    KucoinPositionDeal.reconcile_exchange_sl(deal)
+
+    assert calls == ["cancel", "place"]
+
+
+def test_top_gainer_short_low_price_stop_is_not_widened():
+    deal = _make_lifecycle(
+        stop_loss=2.0,
+        stop_loss_price=0.0,
+        position=Position.short,
+    )
+    deal.execution.active_bot.name = "top_gainer_short"
+    deal.execution.active_bot.trailing = False
+    deal.execution.active_bot.deal.opening_price = 0.04
+    deal.execution.price_precision = 5
+    deal.execution.kucoin_symbol_data.tick_size = 0.00001
+    deal.execution.tick_size = 0.00001
+    deal.klines = None
+
+    Lifecycle.exit(deal, 0.04)
+
+    assert deal.execution.active_bot.deal.stop_loss_price == 0.0408
+
+
+def _stop_limit_lifecycle(
+    *, position: Position, closed_close: float, stop_placed_ago_ms: int = 180_000
+) -> Lifecycle:
+    """A bot whose native stop-limit is live, with one closed candle.
+
+    The closed candle closes 60s ago; by default the stop was placed before it.
+    """
+    stop_price = 102.0 if position == Position.short else 98.0
+    lifecycle = _make_lifecycle(
+        stop_loss=2.0, stop_loss_price=stop_price, position=position
+    )
+    lifecycle.execution.active_bot.trailing = False
+    lifecycle.execution.active_bot.deal.conditional_close_order = ConditionalCloseOrder(
+        client_oid="native-stop",
+        order_id="native-stop-id",
+        requested_qty=1,
+        stop_price=stop_price,
+        deal_type=DealType.stop_loss,
+    )
+    now_ms = int(time() * 1000)
+    lifecycle.execution.active_bot.orders = [
+        OrderModel(
+            order_id="native-stop-id",
+            client_oid="native-stop",
+            pair="BEATUSDTM",
+            order_type=OrderType.limit,
+            order_side="buy" if position == Position.short else "sell",
+            time_in_force="GTC",
+            timestamp=now_ms - stop_placed_ago_ms,
+            qty=0,
+            price=0,
+            requested_qty=1,
+            stop_price=stop_price,
+            status=OrderStatus.NEW,
+            deal_type=DealType.stop_loss,
+        )
+    ]
+    lifecycle.klines = [
+        [now_ms - 120_000, 100.0, 100.0, 90.0, closed_close, 1.0, now_ms - 60_001],
+        [now_ms - 60_000, closed_close, 100.0, 90.0, 99.0, 1.0, now_ms + 1],
+    ]
+    return lifecycle
+
+
+@pytest.mark.parametrize(
+    "position,wick_price", [(Position.long, 90.0), (Position.short, 110.0)]
+)
+def test_wick_beyond_stop_never_closes_at_market(position, wick_price):
+    """KuCoin owns the stop: a live tick deep in a wick is not a bot-side exit."""
+    closed_close = 99.0 if position == Position.long else 101.0
+    lifecycle = _stop_limit_lifecycle(position=position, closed_close=closed_close)
+    close_calls: list[Any] = []
+    cast(Any, lifecycle.execution).close_all = lambda **kwargs: close_calls.append(
+        kwargs
+    )
+
+    Lifecycle.exit(lifecycle, wick_price)
+
+    assert close_calls == []
+
+
+@pytest.mark.parametrize(
+    "position,closed_close", [(Position.long, 97.0), (Position.short, 103.0)]
+)
+def test_closed_candle_beyond_stop_limit_closes_missed_stop_at_market(
+    position, closed_close
+):
+    """Stop 98/102 with a 0.5% limit gives 97.51/102.51; a close past it missed."""
+    lifecycle = _stop_limit_lifecycle(position=position, closed_close=closed_close)
+    close_calls: list[Any] = []
+
+    def close_all(**kwargs):
+        close_calls.append(kwargs)
+        return lifecycle.execution.active_bot
+
+    cast(Any, lifecycle.execution).close_all = close_all
+
+    Lifecycle.exit(lifecycle, closed_close)
+
+    assert close_calls == [{"deal_type": DealType.stop_loss, "market_only": True}]
+
+
+@pytest.mark.parametrize(
+    "position,closed_close", [(Position.long, 97.0), (Position.short, 103.0)]
+)
+def test_candle_that_closed_before_the_stop_existed_never_closes_at_market(
+    position, closed_close
+):
+    """A breakout entry or fresh trailing stop can sit past the prior close."""
+    lifecycle = _stop_limit_lifecycle(
+        position=position, closed_close=closed_close, stop_placed_ago_ms=30_000
+    )
+    close_calls: list[Any] = []
+    cast(Any, lifecycle.execution).close_all = lambda **kwargs: close_calls.append(
+        kwargs
+    )
+
+    Lifecycle.exit(lifecycle, 100.0)
+
+    assert close_calls == []
+
+
+@pytest.mark.parametrize(
+    "position,closed_close", [(Position.long, 97.6), (Position.short, 102.4)]
+)
+def test_closed_candle_between_stop_and_limit_leaves_stop_limit_to_fill(
+    position, closed_close
+):
+    lifecycle = _stop_limit_lifecycle(position=position, closed_close=closed_close)
+    close_calls: list[Any] = []
+    cast(Any, lifecycle.execution).close_all = lambda **kwargs: close_calls.append(
+        kwargs
+    )
+
+    Lifecycle.exit(lifecycle, closed_close)
+
+    assert close_calls == []
+
+
+def test_reconcile_exchange_sl_places_when_exchange_missing():
+    """Drift case: bot expected an SL, exchange has none — re-place it."""
+    calls: list[str] = []
+    deal = _make_deal()
+    # Bot has a recorded SL order that should be on the exchange
+    deal.active_bot.orders = [
+        OrderModel(
+            order_id="sl-1",
+            order_type="market",
+            pair="BEATUSDT",
+            order_side="sell",
+            qty=1,
+            price=98.0,
+            status=OrderStatus.NEW,
+            timestamp=int(time() * 1000)
+            - (KucoinPositionDeal.STOP_LOSS_REPLACE_COOLDOWN_MS + 1000),
+            time_in_force="GTC",
+            deal_type=DealType.stop_loss,
+        )
+    ]
+    deal.cancel_current_sl = lambda **kwargs: calls.append("cancel")
+    deal.place_stop_loss = lambda **kwargs: calls.append("place")
+
+    KucoinPositionDeal.reconcile_exchange_sl(deal)
+
+    assert calls == ["cancel", "place"]
+
+
+def test_exit_panic_closes_stale_mild_loser_after_three_days(monkeypatch):
+    deal = _make_lifecycle(stop_loss=0)
+    deal.klines = None
+    deal.execution.active_bot = BotModel(
+        pair="BEATUSDTM",
+        market_type=MarketType.FUTURES,
+        position=Position.long,
+        stop_loss=0,
+        trailing=False,
+        take_profit=0,
+        deal=DealModel(
+            opening_price=100.0,
+            opening_timestamp=1_000,
+        ),
+    )
+    deal.execution.active_bot.position = Position.long
+    cast(Any, deal.execution).controller = types.SimpleNamespace(
+        save=lambda bot: None,
+        update_logs=lambda *args, **kwargs: None,
+    )
+    closed: list[bool] = []
+    cast(Any, deal.execution).close_all = lambda: closed.append(True)
+
+    monkeypatch.setattr(
+        "streaming.lifecycle.time",
+        lambda: (1_000 + (4 * 24 * 60 * 60 * 1000)) / 1000,
+    )
+
+    Lifecycle.exit(deal, 99.5)
+
+    assert closed == [True]
+
+
+def test_top_gainer_short_is_not_closed_by_stale_position_rule(monkeypatch):
+    deal = _make_lifecycle(stop_loss=0, position=Position.short)
+    deal.klines = None
+    deal.execution.active_bot.name = "top_gainer_short"
+    deal.execution.active_bot.trailing = False
+    deal.execution.active_bot.deal.opening_price = 100.0
+    deal.execution.active_bot.deal.opening_timestamp = 1_000
+    cast(Any, deal.execution).controller = types.SimpleNamespace(
+        save=lambda bot: None,
+        update_logs=lambda *args, **kwargs: None,
+    )
+    closed: list[bool] = []
+    cast(Any, deal.execution).close_all = lambda: closed.append(True)
+
+    monkeypatch.setattr(
+        "streaming.lifecycle.time",
+        lambda: (1_000 + (4 * 24 * 60 * 60 * 1000)) / 1000,
+    )
+
+    Lifecycle.exit(deal, 100.5)
+
+    assert closed == []
+
+
+def test_exit_keeps_stale_loser_below_panic_close_band(monkeypatch):
+    deal = _make_lifecycle(stop_loss=0)
+    deal.klines = None
+    deal.execution.active_bot = BotModel(
+        pair="BEATUSDTM",
+        market_type=MarketType.FUTURES,
+        position=Position.long,
+        stop_loss=0,
+        trailing=False,
+        take_profit=0,
+        deal=DealModel(
+            opening_price=100.0,
+            opening_timestamp=1_000,
+        ),
+    )
+    deal.execution.active_bot.position = Position.long
+    cast(Any, deal.execution).controller = types.SimpleNamespace(
+        save=lambda bot: None,
+        update_logs=lambda *args, **kwargs: None,
+    )
+    closed: list[bool] = []
+    cast(Any, deal.execution).close_all = lambda: closed.append(True)
+
+    monkeypatch.setattr(
+        "streaming.lifecycle.time",
+        lambda: (1_000 + (4 * 24 * 60 * 60 * 1000)) / 1000,
+    )
+
+    Lifecycle.exit(deal, 98.9)
+
+    assert closed == []
+
+
+def test_reconcile_exchange_sl_skips_on_api_failure():
+    """API blip must not cancel/replace a possibly-still-valid SL."""
+    calls: list[str] = []
+    deal = _make_deal()
+    deal.active_bot.orders = [
+        OrderModel(
+            order_id="sl-1",
+            order_type="market",
+            pair="BEATUSDT",
+            order_side="sell",
+            qty=1,
+            price=98.0,
+            status=OrderStatus.NEW,
+            timestamp=int(time() * 1000),
+            time_in_force="GTC",
+            deal_type=DealType.stop_loss,
+        )
+    ]
+
+    def boom(symbol):
+        raise RuntimeError("transient 5xx")
+
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_all_stop_loss_orders=boom,
+        batch_cancel_stop_loss_orders=lambda ids: None,
+        retrieve_order=_done_order,
+    )
+    deal.cancel_current_sl = lambda **kwargs: calls.append("cancel")
+    deal.place_stop_loss = lambda **kwargs: calls.append("place")
+
+    KucoinPositionDeal.reconcile_exchange_sl(deal)
+
+    assert calls == []
+
+
+def test_reconcile_exchange_sl_adopts_exchange_drift_without_replacing():
+    """If exchange SL drifts but is still valid, adopt the exchange price as truth."""
+    calls: list[str] = []
+    deal = _make_deal(stop_loss_price=98.0)
+    deal.active_bot.orders = [
+        OrderModel(
+            order_id="sl-1",
+            order_type="market",
+            pair="BEATUSDT",
+            order_side="sell",
+            qty=1,
+            price=98.0,
+            status=OrderStatus.NEW,
+            timestamp=int(time() * 1000),
+            time_in_force="GTC",
+            deal_type=DealType.stop_loss,
+        )
+    ]
+    # Exchange shows an SL at 97.5 (not 98.0). Within cooldown — should not replace.
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_all_stop_loss_orders=lambda symbol: [
+            _stop_order(stop_price="97.5", id="x-1")
+        ],
+        batch_cancel_stop_loss_orders=lambda ids: None,
+        retrieve_order=_done_order,
+    )
+    deal.cancel_current_sl = lambda **kwargs: calls.append("cancel")
+    deal.place_stop_loss = lambda **kwargs: calls.append("place")
+
+    KucoinPositionDeal.reconcile_exchange_sl(deal)
+
+    assert calls == []
+    # Exchange price was adopted as truth
+    assert deal.active_bot.deal.stop_loss_price == 97.5
+
+
+def test_reconcile_exchange_sl_replaces_after_drift_once_ratchet_is_material():
+    """
+    Regression for the ratchet going permanently dead after the first drift:
+    real KuCoin stop-market orders report price=0 (only stop_price lives on
+    the exchange), so _bot_known_stop_order always falls back to
+    deal.stop_loss_price — the bot's freshly-ratcheted target. Case 2 used to
+    overwrite that target with the exchange's stale price before Case 3 could
+    compare them, so current == new and the ratchet could never fire again
+    for the life of the deal. It must still replace once the ratcheted
+    target is materially tighter and the cooldown has elapsed.
+    """
+    calls: list[str] = []
+    old_timestamp = int(time() * 1000) - 60_000  # past the 30s cooldown
+    deal = _make_deal(stop_loss_price=98.5)
+    deal.active_bot.name = "top_gainer_early_momentum"
+    deal.active_bot.orders = [
+        OrderModel(
+            order_id="sl-1",
+            order_type="market",
+            pair="BEATUSDT",
+            order_side="sell",
+            qty=1,
+            price=0.0,
+            status=OrderStatus.NEW,
+            timestamp=old_timestamp,
+            time_in_force="GTC",
+            deal_type=DealType.stop_loss,
+        )
+    ]
+    # Exchange still has the stale SL from placement time.
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_all_stop_loss_orders=lambda symbol: [
+            _stop_order(stop_price="97.5", id="x-1")
+        ],
+        batch_cancel_stop_loss_orders=lambda ids: None,
+        retrieve_order=_done_order,
+    )
+    deal.cancel_current_sl = lambda **kwargs: calls.append("cancel")
+    deal.place_stop_loss = lambda **kwargs: calls.append("place")
+
+    KucoinPositionDeal.reconcile_exchange_sl(deal)
+
+    assert calls == ["cancel", "place"]
+
+
+@pytest.mark.parametrize("position", [Position.long, Position.short])
+def test_trailing_stop_resizes_after_scale_in_even_during_replace_cooldown(position):
+    short = position == Position.short
+    intended_price = 96.0 if short else 104.0
+    exchange_price = 95.5 if short else 104.5
+    now_ms = int(time() * 1000)
+    trailing_order = OrderModel(
+        order_id="trail-before-increase",
+        order_type="market",
+        pair="BEATUSDTM",
+        order_side="buy" if short else "sell",
+        qty=100,
+        price=exchange_price,
+        status=OrderStatus.NEW,
+        timestamp=now_ms,
+        time_in_force="GTC",
+        deal_type=DealType.trailing_profit,
+    )
+    deal = _make_deal(
+        position=position,
+        trailing_stop_loss_price=intended_price,
+        orders=[trailing_order],
+    )
+    cancelled = []
+    placed = []
+
+    def place(**kwargs):
+        placed.append(kwargs)
+        return OrderBase(
+            order_id="trail-after-increase",
+            deal_type=DealType.trailing_profit,
+            order_type="market",
+            pair=kwargs["symbol"],
+            order_side=kwargs["side"].value,
+            qty=kwargs["size"],
+            price=kwargs["stop_price"],
+            timestamp=now_ms,
+            time_in_force="GTC",
+            status=OrderStatus.NEW,
+        )
+
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_futures_position=lambda symbol: _position(-125 if short else 125),
+        get_all_stop_loss_orders=lambda symbol: [
+            _stop_order(
+                id="trail-before-increase", stop_price=str(exchange_price), size=100
+            )
+        ],
+        batch_cancel_stop_loss_orders=lambda ids: cancelled.extend(ids),
+        place_futures_order=place,
+        retrieve_order=_done_order,
+    )
+    deal.reconcile_trailing_stop_loss()
+    assert cancelled == ["trail-before-increase"]
+    assert len(placed) == 1
+    assert placed[0]["size"] == 125
+    assert placed[0]["reduce_only"] is True
+    assert placed[0]["order_type"] == OrderType.limit
+    # Quantity replacement preserves a tighter manually adjusted stop.
+    assert placed[0]["stop_price"] == exchange_price
+    assert deal.active_bot.deal.trailing_stop_loss_price == exchange_price
+
+
+@pytest.mark.parametrize("fill_price", [0, 104])
+def test_immediately_filled_trailing_stop_waits_for_execution_reconciliation(
+    fill_price,
+):
+    from unittest.mock import Mock
+
+    deal = _make_deal(trailing_stop_loss_price=104)
+    deal.active_bot.status = Status.active
+    deal.active_bot.deal.opening_qty = 100
+    filled = OrderBase(
+        order_id="immediate-trailing-fill",
+        pair=deal.kucoin_symbol,
+        order_type="market",
+        order_side="sell",
+        qty=100,
+        price=fill_price,
+        timestamp=1775008219262,
+        time_in_force="GTC",
+        status=OrderStatus.FILLED,
+        deal_type=DealType.trailing_profit,
+    )
+    deal.kucoin_futures_api = types.SimpleNamespace(
+        get_futures_position=Mock(side_effect=[_position(100), _position(0)]),
+        get_all_stop_loss_orders=lambda symbol: [],
+        place_futures_order=lambda **kwargs: filled,
+        retrieve_order=_done_order,
+    )
+    deal.place_trailing_stop_loss()
+    assert deal.active_bot.status == Status.active
+    assert deal.active_bot.deal.closing_qty == 0
+    assert deal.active_bot.deal.closing_price == 0
+    assert deal.active_bot.orders[-1].price == fill_price
+    assert deal.awaiting_close_confirmation()

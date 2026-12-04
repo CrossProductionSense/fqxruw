@@ -1,0 +1,52 @@
+{
+  "version": "0.0.2",
+  "configurations": [
+    {
+      "type": "chrome",
+      "request": "launch",
+      "name": "Terminal: Vite",
+      "url": "http://localhost:5173",
+      "webRoot": "${workspaceFolder}/terminal",
+      "sourceMapPathOverrides": {
+        "webpack:///src/*": "${webRoot}/*"
+      },
+      "outFiles": [
+        "${workspaceFolder}/terminal/**/*.js",
+        "${workspaceFolder}/terminal/src/node_modules/**"
+      ],
+      "skipFiles": ["<node_internals>/**", "!**/node_modules/**"]
+    },
+    {
+      "name": "Python: FastAPI",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "uvicorn",
+      "cwd": "${workspaceFolder}",
+      "justMyCode": false,
+      "console": "internalConsole",
+      "envFile": "${workspaceFolder}/.env",
+      "args": ["api.main:app", "--port", "8008"]
+    },
+    {
+      "name": "Python: streaming",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "streaming.main",
+      "cwd": "${workspaceFolder}",
+      "console": "internalConsole",
+      "envFile": "${workspaceFolder}/.env",
+      "env": {
+        "LOG_LEVEL": "DEBUG"
+      },
+      "justMyCode": false
+    },
+    {
+      "name": "Python: cronjobs",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/api/cronjobs.py",
+      "console": "internalConsole",
+      "justMyCode": true
+    }
+  ]
+}

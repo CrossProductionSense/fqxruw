@@ -1,0 +1,225 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+from time import sleep
+from typing import Sequence
+
+from pybinbot import (
+    BinanceErrors,
+    ExchangeId,
+    BotModel,
+    LowBalanceCleanupError,
+    Position,
+    Status,
+    round_numbers,
+)
+
+from api.databases.crud.autotrade_crud import AutotradeCrud
+from api.databases.crud.balances_crud import BalancesCrud
+from api.databases.crud.bot_crud import BotTableCrud
+from api.databases.crud.symbols_crud import SymbolsCrud
+from api.databases.tables.bot_table import BotTable
+from api.exchange_apis.binance.deals.factory import BinanceDeal
+from api.exchange_apis.binance.orders import BinanceOrderController
+from api.tools.handle_error import json_response
+
+
+class Assets(BinanceOrderController):
+    """
+    Assets class inherits from OrderController
+    which inherits from Account class
+
+    These are entities that are dependent on Binance's account API.
+
+    The reason why we started to need OrderController
+    is because clean_balance_assets needs to execute
+    orders now to clean BNB dust. Assets class was previously using only the Account class
+    """
+
+    def __init__(self, session):
+        self.usd_balance = 0
+        self.autotrade_settings = AutotradeCrud(session=session).get_settings()
+        self.fiat = self.autotrade_settings.fiat
+        self.exception_list: list[str] = ["NFT", "BNB"]
+        self.exception_list.append(self.fiat)
+        self.bot_controller = BotTableCrud(session=session)
+        self.balances_controller = BalancesCrud(session=session)
+        self.symbols_crud = SymbolsCrud()
+
+    def store_balance(self) -> dict:
+        """
+        Alternative PnL data that runs as a cronjob everyday once at 12:00.
+        This works outside of context.
+
+        Stores current balance in DB and estimated
+        total balance in fiat (USDC) for the day.
+
+        Better than deprecated store_balance_snapshot
+        - it doesn't required high weight
+        - it can be tweaked to have our needed format
+        - the result of total_usdc is pretty much the same, the difference is in 0.001 USDC
+        - however we don't need a loop and we decreased one network request (also added one, because we still need the raw_balance to display charts)
+        """
+        wallet_balance = self.get_wallet_balance()
+        itemized_balance = self.get_raw_balance()
+
+        rate = self.get_ticker_price(f"BTC{self.fiat}")
+
+        total_wallet_balance: float = 0
+        for item in wallet_balance:
+            if item["balance"] and float(item["balance"]) > 0:
+                total_wallet_balance += float(item["balance"])
+
+        total_fiat = total_wallet_balance * float(rate)
+        response = self.balances_controller.create_balance_series(
+            itemized_balance,
+            round_numbers(total_fiat, 4),
+            exchange_id=ExchangeId.BINANCE,
+        )
+        return response
+
+    async def retrieve_gainers_losers(self, market_asset="USDC"):
+        """
+        Create and return a ranking with gainers vs losers data
+        """
+        data = self.ticker_24()
+        gainers_losers_list = [
+            item for item in data if item["symbol"].endswith(market_asset)
+        ]
+        gainers_losers_list.sort(
+            reverse=True, key=lambda item: float(item["priceChangePercent"])
+        )
+
+        return json_response(
+            {
+                "message": "Successfully retrieved gainers and losers data",
+                "data": gainers_losers_list,
+            }
+        )
+
+    def clean_balance_assets(self, bypass=False) -> list[str]:
+        """
+        Check if there are many small assets (0.000.. BTC)
+        if there are more than 5 (number of bots)
+        transfer to BNB
+        """
+        data = self.get_account_balance()
+        all_symbols = self.symbols_crud.get_all()
+        assets = []
+
+        active_bots: Sequence[BotTable] = self.bot_controller.get(status=Status.active)
+        for bot in active_bots:
+            base_asset = bot.pair.replace(bot.quote_asset, "")
+            self.exception_list.append(base_asset)
+
+        for item in data["balances"]:
+            if item["asset"] not in self.exception_list and float(item["free"]) > 0:
+                assets.append(item["asset"])
+
+        if len(assets) < 5 and not bypass:
+            raise LowBalanceCleanupError(
+                "Amount of assets in balance is low. Transfer not needed."
+            )
+        else:
+            try:
+                all_symbol_ids = {s.base_asset for s in all_symbols}
+                idle_assets = [
+                    a
+                    for a in (all_symbol_ids & set(assets))
+                    if a not in self.exception_list
+                ]
+                if self.fiat in idle_assets:
+                    idle_assets.remove(self.fiat)
+                self.transfer_dust(idle_assets)
+
+                # Pause to make sure dust transfer is processed
+                sleep(3)
+                data = self.get_account_balance()
+                available_bnb = next(
+                    (
+                        float(item["free"])
+                        for item in data["balances"]
+                        if item["asset"] == "BNB"
+                    ),
+                    0,
+                )
+
+                if available_bnb == 0:
+                    return assets
+
+                # Transfer dust endpoint always converts to BNB
+                self.buy_order(symbol=f"BNB{self.fiat}", qty=available_bnb)
+            except BinanceErrors as error:
+                if error.code == -5005:
+                    for asset in assets:
+                        for string in error.message.split():
+                            if asset == string:
+                                self.exception_list.append(asset)
+                                break
+                    self.clean_balance_assets(bypass=bypass)
+                else:
+                    raise error
+
+        return assets
+
+    def disable_isolated_accounts(self):
+        """
+        Check and disable isolated accounts
+        """
+        info = self.signed_request(url=self.isolated_account_url, payload={})
+        msg = "Disabling isolated margin account not required yet."
+        for item in info["assets"]:
+            # Liquidate price = 0 guarantees there is no loan unpaid
+            if float(item["liquidatePrice"]) == 0:
+                if float(item["baseAsset"]["free"]) > 0:
+                    self.transfer_isolated_margin_to_spot(
+                        asset=item["baseAsset"]["asset"],
+                        symbol=item["symbol"],
+                        amount=float(item["baseAsset"]["free"]),
+                    )
+
+                if float(item["quoteAsset"]["free"]) > 0:
+                    self.transfer_isolated_margin_to_spot(
+                        asset=item["quoteAsset"]["asset"],
+                        symbol=item["symbol"],
+                        amount=float(item["quoteAsset"]["free"]),
+                    )
+
+                self.disable_isolated_margin_account(item["symbol"])
+                msg = "Sucessfully finished disabling isolated margin accounts."
+
+        return msg
+
+    def one_click_liquidation(
+        self, pair: str, bot_strategy: str = "margin", bypass_check: bool = False
+    ) -> BotTable | None:
+        """
+        Emulate Binance Dashboard
+        One click liquidation function
+
+        This endpoint is different than the margin_liquidation function
+        in that it contains some clean up functionality in the cases
+        where there are are still funds in the isolated pair.
+        Therefore, it should clean all bots with provided pairs without filtering
+        by status.
+
+        market arg is required, because there can be repeated
+        pairs in both MARGIN and SPOT markets.
+        """
+
+        strategy = Position.short if bot_strategy == "margin" else Position.long
+
+        bot = self.bot_controller.get_one(
+            symbol=pair, position=strategy, status=Status.all
+        )
+
+        if not bot:
+            return bot
+
+        active_bot = BotModel.dump_from_table(bot)
+        deal = BinanceDeal(active_bot, db_table=BotTable)
+
+        if strategy == Position.short:
+            deal.margin_liquidation(pair)
+        else:
+            deal.spot_liquidation(pair)
+
+        return bot
