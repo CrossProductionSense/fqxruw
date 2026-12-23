@@ -39,7 +39,7 @@ dev = [
     "vcrpy>=9.4.2",
     "types-requests>=2.33.0.20260518",
     "types-python-dateutil",
-    "httpx>=0.28.1",
+    "httpx>=0.29.0",
     "mypy>=2.1.0",
     "ruff==0.17.4",
 ]
